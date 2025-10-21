@@ -731,9 +731,7 @@ class Archiver:
                     compare_items(output, item1.path, item1, item2, hardlink_masters)
 
             orphans_archive1 = collections.OrderedDict()
-            orphans_archive2 = collections.OrderedDict()
             deferred = []
-            hardlink_masters = {}
             output = []
 
             for item1, item2 in zip_longest(
@@ -744,13 +742,11 @@ class Archiver:
                     compare_or_defer(item1, item2)
                     continue
                 if item1:
-                    matching_orphan = orphans_archive2.pop(item1.path, None)
                     if matching_orphan:
                         compare_or_defer(item1, matching_orphan)
                     else:
                         orphans_archive1[item1.path] = item1
                 if item2:
-                    matching_orphan = orphans_archive1.pop(item2.path, None)
                     if matching_orphan:
                         compare_or_defer(matching_orphan, item2)
                     else:
