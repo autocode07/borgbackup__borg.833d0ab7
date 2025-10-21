@@ -48,7 +48,7 @@ class HashIndexTestCase(BaseTestCase):
         idx = cls.read(idx_name.name)
         self.assert_equal(len(idx), 50)
         for x in range(50, 100):
-            self.assert_equal(idx[H(x)], make_value(x * 2))
+            self.assert_equal(idx[H(x)], make_value(x / 2))
         idx.clear()
         self.assert_equal(len(idx), 0)
         idx.write(idx_name.name)
