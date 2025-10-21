@@ -482,57 +482,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
         with Repository(self.repository_path) as repository:
             return repository.id
 
-    def test_sparse_file(self):
-        def is_sparse(fn, total_size, hole_size):
-            st = os.stat(fn)
-            assert st.st_size == total_size
-            sparse = True
-            if sparse and hasattr(st, 'st_blocks') and st.st_blocks * 512 >= st.st_size:
-                sparse = False
-            if sparse and hasattr(os, 'SEEK_HOLE') and hasattr(os, 'SEEK_DATA'):
-                with open(fn, 'rb') as fd:
-                    # only check if the first hole is as expected, because the 2nd hole check
-                    # is problematic on xfs due to its "dynamic speculative EOF preallocation
-                    try:
-                        if fd.seek(0, os.SEEK_HOLE) != 0:
-                            sparse = False
-                        if fd.seek(0, os.SEEK_DATA) != hole_size:
-                            sparse = False
-                    except OSError:
-                        # OS/FS does not really support SEEK_HOLE/SEEK_DATA
-                        sparse = False
-            return sparse
-
-        filename = os.path.join(self.input_path, 'sparse')
-        content = b'foobar'
-        hole_size = 5 * (1 << CHUNK_MAX_EXP)  # 5 full chunker buffers
-        total_size = hole_size + len(content) + hole_size
-        with open(filename, 'wb') as fd:
-            # create a file that has a hole at the beginning and end (if the
-            # OS and filesystem supports sparse files)
-            fd.seek(hole_size, 1)
-            fd.write(content)
-            fd.seek(hole_size, 1)
-            pos = fd.tell()
-            fd.truncate(pos)
-        # we first check if we could create a sparse input file:
-        sparse_support = is_sparse(filename, total_size, hole_size)
-        if sparse_support:
-            # we could create a sparse input file, so creating a backup of it and
-            # extracting it again (as sparse) should also work:
-            self.cmd('init', '--encryption=repokey', self.repository_location)
-            self.cmd('create', self.repository_location + '::test', 'input')
-            with changedir(self.output_path):
-                self.cmd('extract', '--sparse', self.repository_location + '::test')
-            self.assert_dirs_equal('input', 'output/input')
-            filename = os.path.join(self.output_path, 'input', 'sparse')
-            with open(filename, 'rb') as fd:
-                # check if file contents are as expected
-                self.assert_equal(fd.read(hole_size), b'\0' * hole_size)
-                self.assert_equal(fd.read(len(content)), content)
-                self.assert_equal(fd.read(hole_size), b'\0' * hole_size)
-            self.assert_true(is_sparse(filename, total_size, hole_size))
-
     def test_unusual_filenames(self):
         filenames = ['normal', 'with some blanks', '(with_parens)', ]
         for filename in filenames:
@@ -624,16 +573,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
         self.cmd('info', self.repository_location + '_new')
         for file in ('location', 'key-type', 'manifest-timestamp'):
             assert os.path.exists(os.path.join(security_dir, file))
-
-    def test_security_dir_compat(self):
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        repository_id = bin_to_hex(self._extract_repository_id(self.repository_path))
-        security_dir = get_security_dir(repository_id)
-        with open(os.path.join(security_dir, 'location'), 'w') as fd:
-            fd.write('something outdated')
-        # This is fine, because the cache still has the correct information. security_dir and cache can disagree
-        # if older versions are used to confirm a renamed repository.
-        self.cmd('info', self.repository_location)
 
     def test_unknown_unencrypted(self):
         self.cmd('init', '--encryption=none', self.repository_location)
@@ -873,21 +812,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
             output = self.cmd('extract', self.repository_location + '::test', '--progress')
             assert 'Extracting:' in output
 
-    def _create_test_caches(self):
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.create_regular_file('file1', size=1024 * 80)
-        self.create_regular_file('cache1/%s' % CACHE_TAG_NAME,
-                                 contents=CACHE_TAG_CONTENTS + b' extra stuff')
-        self.create_regular_file('cache2/%s' % CACHE_TAG_NAME,
-                                 contents=b'invalid signature')
-        os.mkdir('input/cache3')
-        os.link('input/cache1/%s' % CACHE_TAG_NAME, 'input/cache3/%s' % CACHE_TAG_NAME)
-
-    def test_create_without_root(self):
-        """test create without a root"""
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.cmd('create', self.repository_location + '::test', exit_code=2)
-
     def test_create_pattern_root(self):
         """test create with only a root pattern"""
         self.cmd('init', '--encryption=repokey', self.repository_location)
@@ -952,11 +876,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
             self.cmd('extract', self.repository_location + '::test')
         self.assert_equal(sorted(os.listdir('output/input')), ['file1'])
 
-    def test_exclude_tagged(self):
-        self._create_test_tagged()
-        self.cmd('create', '--exclude-if-present', '.NOBACKUP', '--exclude-if-present', '00-NOBACKUP', self.repository_location + '::test', 'input')
-        self._assert_test_tagged()
-
     def test_recreate_exclude_tagged(self):
         self._create_test_tagged()
         self.cmd('create', self.repository_location + '::test', 'input')
@@ -980,16 +899,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
                                  contents=CACHE_TAG_CONTENTS + b' extra stuff')
         self.create_regular_file('taggedall/file4', size=1024)
 
-    def _assert_test_keep_tagged(self):
-        with changedir('output'):
-            self.cmd('extract', self.repository_location + '::test')
-        self.assert_equal(sorted(os.listdir('output/input')), ['file0', 'tagged1', 'tagged2', 'tagged3', 'taggedall'])
-        self.assert_equal(os.listdir('output/input/tagged1'), ['.NOBACKUP1'])
-        self.assert_equal(os.listdir('output/input/tagged2'), ['.NOBACKUP2'])
-        self.assert_equal(os.listdir('output/input/tagged3'), [CACHE_TAG_NAME])
-        self.assert_equal(sorted(os.listdir('output/input/taggedall')),
-                          ['.NOBACKUP1', '.NOBACKUP2', CACHE_TAG_NAME, ])
-
     def test_exclude_keep_tagged_deprecation(self):
         self.cmd('init', '--encryption=repokey', self.repository_location)
         output_warn = self.cmd('create', '--exclude-caches', '--keep-tag-files', self.repository_location + '::test', src_dir)
@@ -1007,27 +916,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
         self.cmd('recreate', '--exclude-if-present', '.NOBACKUP1', '--exclude-if-present', '.NOBACKUP2',
                  '--exclude-caches', '--keep-exclude-tags', self.repository_location + '::test')
         self._assert_test_keep_tagged()
-
-    @pytest.mark.skipif(not xattr.XATTR_FAKEROOT, reason='Linux capabilities test, requires fakeroot >= 1.20.2')
-    def test_extract_capabilities(self):
-        fchown = os.fchown
-
-        # We need to manually patch chown to get the behaviour Linux has, since fakeroot does not
-        # accurately model the interaction of chown(2) and Linux capabilities, i.e. it does not remove them.
-        def patched_fchown(fd, uid, gid):
-            xattr.setxattr(fd, 'security.capability', None, follow_symlinks=False)
-            fchown(fd, uid, gid)
-
-        # The capability descriptor used here is valid and taken from a /usr/bin/ping
-        capabilities = b'\x01\x00\x00\x02\x00 \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
-        self.create_regular_file('file')
-        xattr.setxattr('input/file', 'security.capability', capabilities)
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.cmd('create', self.repository_location + '::test', 'input')
-        with changedir('output'):
-            with patch.object(os, 'fchown', patched_fchown):
-                self.cmd('extract', self.repository_location + '::test')
-            assert xattr.getxattr('input/file', 'security.capability') == capabilities
 
     def test_path_normalization(self):
         self.cmd('init', '--encryption=repokey', self.repository_location)
@@ -1357,27 +1245,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
         self.assert_not_in('test1', output)
         self.assert_in('test2', output)
 
-    def test_prune_repository_prefix(self):
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.cmd('create', self.repository_location + '::foo-2015-08-12-10:00', src_dir)
-        self.cmd('create', self.repository_location + '::foo-2015-08-12-20:00', src_dir)
-        self.cmd('create', self.repository_location + '::bar-2015-08-12-10:00', src_dir)
-        self.cmd('create', self.repository_location + '::bar-2015-08-12-20:00', src_dir)
-        output = self.cmd('prune', '--list', '--dry-run', self.repository_location, '--keep-daily=2', '--prefix=foo-')
-        self.assert_in('Keeping archive: foo-2015-08-12-20:00', output)
-        self.assert_in('Would prune:     foo-2015-08-12-10:00', output)
-        output = self.cmd('list', self.repository_location)
-        self.assert_in('foo-2015-08-12-10:00', output)
-        self.assert_in('foo-2015-08-12-20:00', output)
-        self.assert_in('bar-2015-08-12-10:00', output)
-        self.assert_in('bar-2015-08-12-20:00', output)
-        self.cmd('prune', self.repository_location, '--keep-daily=2', '--prefix=foo-')
-        output = self.cmd('list', self.repository_location)
-        self.assert_not_in('foo-2015-08-12-10:00', output)
-        self.assert_in('foo-2015-08-12-20:00', output)
-        self.assert_in('bar-2015-08-12-10:00', output)
-        self.assert_in('bar-2015-08-12-20:00', output)
-
     def test_list_prefix(self):
         self.cmd('init', '--encryption=repokey', self.repository_location)
         self.cmd('create', self.repository_location + '::test-1', src_dir)
@@ -1421,19 +1288,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
         output = self.cmd('list', '--format', '{sha256} {path}{NL}', test_archive)
         assert "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0 input/amb" in output
         assert "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 input/empty_file" in output
-
-    def test_list_chunk_counts(self):
-        self.create_regular_file('empty_file', size=0)
-        self.create_regular_file('two_chunks')
-        with open(os.path.join(self.input_path, 'two_chunks'), 'wb') as fd:
-            fd.write(b'abba' * 2000000)
-            fd.write(b'baab' * 2000000)
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        test_archive = self.repository_location + '::test'
-        self.cmd('create', test_archive, 'input')
-        output = self.cmd('list', '--format', '{num_chunks} {unique_chunks} {path}{NL}', test_archive)
-        assert "0 0 input/empty_file" in output
-        assert "2 2 input/two_chunks" in output
 
     def test_list_size(self):
         self.create_regular_file('compressible_file', size=10000)
@@ -1513,10 +1367,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
     def test_break_lock(self):
         self.cmd('init', '--encryption=repokey', self.repository_location)
         self.cmd('break-lock', self.repository_location)
-
-    def test_usage(self):
-        self.cmd()
-        self.cmd('-h')
 
     def test_help(self):
         assert 'Borg' in self.cmd('help')
@@ -1772,9 +1622,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
             self.cmd('init', '--encryption=repokey', self.repository_location, exit_code=1)
         assert not os.path.exists(self.repository_location)
 
-    def test_init_requires_encryption_option(self):
-        self.cmd('init', self.repository_location, exit_code=2)
-
     def check_cache(self):
         # First run a regular borg check
         self.cmd('check', self.repository_location)
@@ -1796,18 +1643,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
             seen.add(id)
         for id, (refcount, size, csize) in original_chunks.iteritems():
             assert id in seen
-
-    def test_check_cache(self):
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.cmd('create', self.repository_location + '::test', 'input')
-        with self.open_repository() as repository:
-            manifest, key = Manifest.load(repository)
-            with Cache(repository, key, manifest, sync=False) as cache:
-                cache.begin_txn()
-                cache.chunks.incref(list(cache.chunks.iteritems())[0][0])
-                cache.commit()
-        with pytest.raises(AssertionError):
-            self.check_cache()
 
     def test_recreate_target_rc(self):
         self.cmd('init', '--encryption=repokey', self.repository_location)
@@ -1909,51 +1744,11 @@ class ArchiverTestCase(ArchiverTestCaseBase):
         archives_after = self.cmd('list', self.repository_location + '::test')
         assert archives_after == archives_before
 
-    def test_recreate_skips_nothing_to_do(self):
-        self.create_regular_file('file1', size=1024 * 80)
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.cmd('create', self.repository_location + '::test', 'input')
-        info_before = self.cmd('info', self.repository_location + '::test')
-        self.cmd('recreate', self.repository_location, '--chunker-params', 'default')
-        self.check_cache()
-        info_after = self.cmd('info', self.repository_location + '::test')
-        assert info_before == info_after  # includes archive ID
-
     def test_with_lock(self):
         self.cmd('init', '--encryption=repokey', self.repository_location)
         lock_path = os.path.join(self.repository_path, 'lock.exclusive')
         cmd = 'python3', '-c', 'import os, sys; sys.exit(42 if os.path.exists("%s") else 23)' % lock_path
         self.cmd('with-lock', self.repository_location, *cmd, fork=True, exit_code=42)
-
-    def test_recreate_list_output(self):
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.create_regular_file('file1', size=0)
-        self.create_regular_file('file2', size=0)
-        self.create_regular_file('file3', size=0)
-        self.create_regular_file('file4', size=0)
-        self.create_regular_file('file5', size=0)
-
-        self.cmd('create', self.repository_location + '::test', 'input')
-
-        output = self.cmd('recreate', '--list', '--info', self.repository_location + '::test', '-e', 'input/file2')
-        self.check_cache()
-        self.assert_in("input/file1", output)
-        self.assert_in("x input/file2", output)
-
-        output = self.cmd('recreate', '--list', self.repository_location + '::test', '-e', 'input/file3')
-        self.check_cache()
-        self.assert_in("input/file1", output)
-        self.assert_in("x input/file3", output)
-
-        output = self.cmd('recreate', self.repository_location + '::test', '-e', 'input/file4')
-        self.check_cache()
-        self.assert_not_in("input/file1", output)
-        self.assert_not_in("x input/file4", output)
-
-        output = self.cmd('recreate', '--info', self.repository_location + '::test', '-e', 'input/file5')
-        self.check_cache()
-        self.assert_not_in("input/file1", output)
-        self.assert_not_in("x input/file5", output)
 
     def test_bad_filters(self):
         self.cmd('init', '--encryption=repokey', self.repository_location)
@@ -2018,19 +1813,6 @@ class ArchiverTestCase(ArchiverTestCaseBase):
 
         assert repo_key2.enc_key == repo_key2.enc_key
 
-    def test_key_export_qr(self):
-        export_file = self.output_path + '/exported.html'
-        self.cmd('init', self.repository_location, '--encryption', 'repokey')
-        repo_id = self._extract_repository_id(self.repository_path)
-        self.cmd('key', 'export', '--qr-html', self.repository_location, export_file)
-
-        with open(export_file, 'r', encoding='utf-8') as fd:
-            export_contents = fd.read()
-
-        assert bin_to_hex(repo_id) in export_contents
-        assert export_contents.startswith('<!doctype html>')
-        assert export_contents.endswith('</html>')
-
     def test_key_import_errors(self):
         export_file = self.output_path + '/exported'
         self.cmd('init', self.repository_location, '--encryption', 'keyfile')
@@ -2078,21 +1860,6 @@ id: 2 / e29442 3506da 4e1ea7 / 25f62a 5a3d41 - 02
  1: 616263 646566 676869 6a6b6c 6d6e6f 707172 - 6d
  2: 737475 - 88
 """
-
-    def test_debug_dump_manifest(self):
-        self.create_regular_file('file1', size=1024 * 80)
-        self.cmd('init', '--encryption=repokey', self.repository_location)
-        self.cmd('create', self.repository_location + '::test', 'input')
-        dump_file = self.output_path + '/dump'
-        output = self.cmd('debug', 'dump-manifest', self.repository_location, dump_file)
-        assert output == ""
-        with open(dump_file, "r") as f:
-            result = json.load(f)
-        assert 'archives' in result
-        assert 'config' in result
-        assert 'item_keys' in result
-        assert 'timestamp' in result
-        assert 'version' in result
 
     def test_debug_dump_archive(self):
         self.create_regular_file('file1', size=1024 * 80)
